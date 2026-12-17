@@ -37,3 +37,20 @@ func TestPhase1ReparsesCompoundSyntax(t *testing.T) {
 		t.Errorf("exit code = %d, want 255", proc.ExitCode)
 	}
 }
+
+func TestHasUnquotedOperator(t *testing.T) {
+	cases := []struct {
+		s    string
+		want bool
+	}{
+		{`findstr /n "^" | findstr /b "[1-2]:"`, true},
+		{`echo "^|"`, false},
+		{`echo ^|`, false},
+		{`echo "^" & echo ok`, true},
+	}
+	for _, tc := range cases {
+		if got := hasUnquotedOperator(tc.s); got != tc.want {
+			t.Errorf("hasUnquotedOperator(%q) = %v, want %v", tc.s, got, tc.want)
+		}
+	}
+}

@@ -120,6 +120,12 @@ func TestRedirects(t *testing.T) {
 			wantStdout: "hello \n",
 		},
 		{
+			name:       "pipe_three_stage_quoted_caret",
+			setupFiles: map[string]string{"lines.txt": "alpha\nbeta\ngamma\n"},
+			script:     "@echo off\ntype lines.txt | findstr /n \"^\" | findstr /b \"[1-2]:\"\n",
+			wantStdout: "1:alpha\n2:beta\n",
+		},
+		{
 			name:      "concat_operator_writes_both",
 			script:    "@echo off\necho first > a.txt & echo second > b.txt\n",
 			wantFiles: map[string]string{"a.txt": "first  \r\n", "b.txt": "second \r\n"},
