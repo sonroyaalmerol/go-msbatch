@@ -3,10 +3,12 @@ package processor
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sonroyaalmerol/go-msbatch/pkg/parser"
 )
@@ -26,6 +28,9 @@ type Debugger struct {
 	StepMode    bool
 	Reader      *bufio.Reader
 	LastCommand string
+	Writer      io.Writer
+
+	mu sync.Mutex
 }
 
 func NewDebugger() *Debugger {
@@ -35,31 +40,62 @@ func NewDebugger() *Debugger {
 		Breakpoints: make(map[int]bool),
 		StepMode:    false,
 		Reader:      bufio.NewReader(os.Stdin),
+		Writer:      os.Stderr,
 	}
 }
 
+func (d *Debugger) out() io.Writer {
+	if d.Writer != nil {
+		return d.Writer
+	}
+	return os.Stderr
+}
+
 func (d *Debugger) SetMode(mode DebugMode) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.Mode = mode
 	d.Enabled = (mode != DebugOff)
 }
 
 func (d *Debugger) IsBreakpoint(line int) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.Breakpoints[line]
 }
 
-func (d *Debugger) AddBreakpoint(line int) {
+func (d *Debugger) addBreakpointLocked(line int) {
+	if d.Breakpoints == nil {
+		d.Breakpoints = make(map[int]bool)
+	}
 	d.Breakpoints[line] = true
 }
 
-func (d *Debugger) RemoveBreakpoint(line int) {
+func (d *Debugger) AddBreakpoint(line int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.addBreakpointLocked(line)
+}
+
+func (d *Debugger) removeBreakpointLocked(line int) {
 	delete(d.Breakpoints, line)
 }
 
+func (d *Debugger) RemoveBreakpoint(line int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.removeBreakpointLocked(line)
+}
+
 func (d *Debugger) ClearBreakpoints() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.Breakpoints = make(map[int]bool)
 }
 
 func (d *Debugger) HasBreakpoints() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return len(d.Breakpoints) > 0
 }
 
@@ -84,16 +120,57 @@ const (
 	ActionQuit
 )
 
+func (d *Debugger) CheckAndPrompt(p *Processor, n parser.Node) DebugAction {
+	if d == nil {
+		return ActionContinue
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !d.Enabled {
+		return ActionContinue
+	}
+
+	shouldBreak := false
+	if d.StepMode {
+		switch n.(type) {
+		case *parser.LabelNode, *parser.CommentNode:
+		default:
+			shouldBreak = true
+		}
+	}
+	if IsBreakpointComment(n) {
+		shouldBreak = true
+	}
+	if d.Breakpoints[n.Pos().Line+1] {
+		shouldBreak = true
+	}
+	if !shouldBreak {
+		return ActionContinue
+	}
+	return d.promptLocked(p, n)
+}
+
 func (d *Debugger) Prompt(p *Processor, n parser.Node) DebugAction {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.promptLocked(p, n)
+}
+
+func (d *Debugger) promptLocked(p *Processor, n parser.Node) DebugAction {
+	if d.Reader == nil {
+		return ActionContinue
+	}
+
 	pos := n.Pos()
 	line := pos.Line + 1
 
-	fmt.Fprintf(p.Stdout, "\n\u001b[36m\u001b[1m[DEBUG]\u001b[0m Breakpoint at %s:%d\n", p.CurrentFile, line)
-	d.printSourceLine(p, n)
-	fmt.Fprintf(p.Stdout, "\n")
+	fmt.Fprintf(d.out(), "\n\u001b[36m\u001b[1m[DEBUG]\u001b[0m Breakpoint at %s:%d\n", p.CurrentFile, line)
+	d.printSourceLine(n)
+	fmt.Fprintf(d.out(), "\n")
 
 	for {
-		fmt.Fprintf(p.Stdout, "\u001b[33m(debug)\u001b[0m ")
+		fmt.Fprintf(d.out(), "\u001b[33m(debug)\u001b[0m ")
 		input, err := d.Reader.ReadString('\n')
 		if err != nil {
 			return ActionContinue
@@ -119,13 +196,13 @@ func (d *Debugger) Prompt(p *Processor, n parser.Node) DebugAction {
 		case "q", "quit", "exit":
 			return ActionQuit
 		case "h", "help", "?":
-			d.printHelp(p)
+			d.printHelp()
 		case "l", "list":
-			d.listBreakpoints(p)
+			d.listBreakpoints()
 		case "v", "vars", "env":
 			d.printVariables(p)
 		case "p", "print":
-			fmt.Fprintf(p.Stdout, "Usage: p <variable>\n")
+			fmt.Fprintf(d.out(), "Usage: p <variable>\n")
 		default:
 			if strings.HasPrefix(strings.ToLower(cmd), "p ") ||
 				strings.HasPrefix(strings.ToLower(cmd), "print ") {
@@ -142,7 +219,7 @@ func (d *Debugger) Prompt(p *Processor, n parser.Node) DebugAction {
 				} else {
 					lineStr = strings.TrimSpace(cmd[6:])
 				}
-				d.addBreakpointFromInput(p, lineStr)
+				d.addBreakpointFromInput(lineStr)
 			} else if strings.HasPrefix(strings.ToLower(cmd), "d ") ||
 				strings.HasPrefix(strings.ToLower(cmd), "delete ") {
 				var lineStr string
@@ -151,15 +228,15 @@ func (d *Debugger) Prompt(p *Processor, n parser.Node) DebugAction {
 				} else {
 					lineStr = strings.TrimSpace(cmd[7:])
 				}
-				d.deleteBreakpointFromInput(p, lineStr)
+				d.deleteBreakpointFromInput(lineStr)
 			} else {
-				fmt.Fprintf(p.Stdout, "Unknown command: %s (type 'h' for help)\n", cmd)
+				fmt.Fprintf(d.out(), "Unknown command: %s (type 'h' for help)\n", cmd)
 			}
 		}
 	}
 }
 
-func (d *Debugger) printHelp(p *Processor) {
+func (d *Debugger) printHelp() {
 	help := `
 Debugger commands:
   c, continue    Continue execution until next breakpoint
@@ -173,10 +250,10 @@ Debugger commands:
   l, list        List all breakpoints
   h, help        Show this help
 `
-	fmt.Fprintf(p.Stdout, "%s", help)
+	fmt.Fprintf(d.out(), "%s", help)
 }
 
-func (d *Debugger) printSourceLine(p *Processor, n parser.Node) {
+func (d *Debugger) printSourceLine(n parser.Node) {
 	pos := n.Pos()
 	line := pos.Line + 1
 
@@ -198,7 +275,7 @@ func (d *Debugger) printSourceLine(p *Processor, n parser.Node) {
 		desc = fmt.Sprintf("[%T]", n)
 	}
 
-	fmt.Fprintf(p.Stdout, "  %d: %s\n", line, strings.TrimSpace(desc))
+	fmt.Fprintf(d.out(), "  %d: %s\n", line, strings.TrimSpace(desc))
 }
 
 func (d *Debugger) printVariables(p *Processor) {
@@ -209,71 +286,71 @@ func (d *Debugger) printVariables(p *Processor) {
 	}
 	sort.Strings(keys)
 
-	fmt.Fprintf(p.Stdout, "Environment variables:\n")
+	fmt.Fprintf(d.out(), "Environment variables:\n")
 	for _, k := range keys {
-		fmt.Fprintf(p.Stdout, "  %s=%s\n", k, snapshot[k])
+		fmt.Fprintf(d.out(), "  %s=%s\n", k, snapshot[k])
 	}
 
 	if len(p.ForVars) > 0 {
-		fmt.Fprintf(p.Stdout, "\nFOR variables:\n")
+		fmt.Fprintf(d.out(), "\nFOR variables:\n")
 		for k, v := range p.ForVars {
-			fmt.Fprintf(p.Stdout, "  %%%%{%s}=%s\n", k, v)
+			fmt.Fprintf(d.out(), "  %%%%{%s}=%s\n", k, v)
 		}
 	}
 }
 
 func (d *Debugger) printVariable(p *Processor, name string) {
 	if val, ok := p.Env.Get(name); ok {
-		fmt.Fprintf(p.Stdout, "  %s=%s\n", name, val)
+		fmt.Fprintf(d.out(), "  %s=%s\n", name, val)
 		return
 	}
 	if val, ok := p.ForVars[name]; ok {
-		fmt.Fprintf(p.Stdout, "  %%%%{%s}=%s\n", name, val)
+		fmt.Fprintf(d.out(), "  %%%%{%s}=%s\n", name, val)
 		return
 	}
-	fmt.Fprintf(p.Stdout, "  Variable '%s' not defined\n", name)
+	fmt.Fprintf(d.out(), "  Variable '%s' not defined\n", name)
 }
 
-func (d *Debugger) addBreakpointFromInput(p *Processor, lineStr string) {
+func (d *Debugger) addBreakpointFromInput(lineStr string) {
 	lineNum, err := strconv.Atoi(lineStr)
 	if err != nil {
-		fmt.Fprintf(p.Stdout, "Invalid line number: %s\n", lineStr)
+		fmt.Fprintf(d.out(), "Invalid line number: %s\n", lineStr)
 		return
 	}
 	if lineNum < 1 {
-		fmt.Fprintf(p.Stdout, "Line number must be positive: %d\n", lineNum)
+		fmt.Fprintf(d.out(), "Line number must be positive: %d\n", lineNum)
 		return
 	}
-	d.AddBreakpoint(lineNum)
-	fmt.Fprintf(p.Stdout, "Breakpoint added at line %d\n", lineNum)
+	d.addBreakpointLocked(lineNum)
+	fmt.Fprintf(d.out(), "Breakpoint added at line %d\n", lineNum)
 }
 
-func (d *Debugger) deleteBreakpointFromInput(p *Processor, lineStr string) {
+func (d *Debugger) deleteBreakpointFromInput(lineStr string) {
 	lineNum, err := strconv.Atoi(lineStr)
 	if err != nil {
-		fmt.Fprintf(p.Stdout, "Invalid line number: %s\n", lineStr)
+		fmt.Fprintf(d.out(), "Invalid line number: %s\n", lineStr)
 		return
 	}
 	if d.Breakpoints[lineNum] {
-		d.RemoveBreakpoint(lineNum)
-		fmt.Fprintf(p.Stdout, "Breakpoint removed at line %d\n", lineNum)
+		d.removeBreakpointLocked(lineNum)
+		fmt.Fprintf(d.out(), "Breakpoint removed at line %d\n", lineNum)
 	} else {
-		fmt.Fprintf(p.Stdout, "No breakpoint at line %d\n", lineNum)
+		fmt.Fprintf(d.out(), "No breakpoint at line %d\n", lineNum)
 	}
 }
 
-func (d *Debugger) listBreakpoints(p *Processor) {
+func (d *Debugger) listBreakpoints() {
 	if len(d.Breakpoints) == 0 {
-		fmt.Fprintf(p.Stdout, "No breakpoints set.\n")
+		fmt.Fprintf(d.out(), "No breakpoints set.\n")
 		return
 	}
-	fmt.Fprintf(p.Stdout, "Breakpoints:\n")
+	fmt.Fprintf(d.out(), "Breakpoints:\n")
 	var lines []int
 	for l := range d.Breakpoints {
 		lines = append(lines, l)
 	}
 	sort.Ints(lines)
 	for _, l := range lines {
-		fmt.Fprintf(p.Stdout, "  line %d\n", l)
+		fmt.Fprintf(d.out(), "  line %d\n", l)
 	}
 }
