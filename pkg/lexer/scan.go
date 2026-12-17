@@ -120,12 +120,6 @@ func (bl *BatchLexer) lexStringDoubleBody(next stateFn) stateFn {
 				}
 				bl.lexPercent()
 				return bl.lexStringDoubleBody(next)
-			case '^':
-				r2 := bl.next()
-				if r2 == 0 {
-					bl.emit(TokenStringDouble)
-					return nil
-				}
 			}
 		}
 	}

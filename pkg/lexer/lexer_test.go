@@ -124,6 +124,19 @@ func TestSingleTokens(t *testing.T) {
 		{"string_double_empty", `""`, []tok{{TokenStringDouble, `""`}}},
 		// unterminated string — EOF ends it
 		{"string_double_unclosed", `"hello`, []tok{{TokenStringDouble, `"hello`}}},
+		// ^ is literal inside double quotes (cmd.exe semantics)
+		{"string_double_caret", `"^"`, []tok{{TokenStringDouble, `"^"`}}},
+		{"string_double_caret_dot", `"^."`, []tok{{TokenStringDouble, `"^."`}}},
+		{"string_double_caret_mid", `"a^b"`, []tok{{TokenStringDouble, `"a^b"`}}},
+		{"string_double_caret_then_pipe", `"^" | echo ok`, []tok{
+			{TokenStringDouble, `"^"`},
+			{TokenWhitespace, " "},
+			{TokenPunctuation, "|"},
+			{TokenWhitespace, " "},
+			{TokenWord, "echo"},
+			{TokenWhitespace, " "},
+			{TokenWord, "ok"},
+		}},
 
 		// ── Backticks are regular characters (not string delimiters) ────────
 		{"backtick_as_word", "`hello`", []tok{{TokenWord, "`hello`"}}},
